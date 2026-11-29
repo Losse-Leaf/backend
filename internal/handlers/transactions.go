@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -25,39 +26,106 @@ var validTxTypes = map[string]bool{
 }
 
 type TransactionRequest struct {
-	Amount                  int64  `json:"amount" binding:"required"` // 分
-	Type                    string `json:"type"`                      // income, expense
-	Category                string `json:"category" binding:"required"`
-	Title                   string `json:"title"`
-	Note                    string `json:"note"`
-	PaymentMethod           string `json:"payment_method"`
-	WishID                  *uint  `json:"wish_id"`
-	OccurredAt              string `json:"occurred_at"`
-	IsInstallment           *bool  `json:"is_installment"`
-	ClearInstallment        bool   `json:"clear_installment"`
-	InstallmentChannelCode  string `json:"installment_channel_code"`
-	InstallmentTotalAmount  int64  `json:"installment_total_amount"`
-	InstallmentMonths       int    `json:"installment_months"`
-	InstallmentMonthlyPay   int64  `json:"installment_monthly_pay"`
-	InstallmentRemainMonths int    `json:"installment_remain_months"`
-	RepaymentDay            int    `json:"repayment_day"`
-	InstallmentFeeMode      string `json:"installment_fee_mode"`
-	InstallmentFeeValue     int64  `json:"installment_fee_value"`
-	FirstDueDate            string `json:"first_due_date"`
-	ClientRequestID         string `json:"client_request_id"`
+	Amount                  int64   `json:"amount"` // 本位币人民币分（人民币记账必填 >0；外币记账可传 0 并由 original_amount + exchange_rate 自动折算）
+	Currency                string  `json:"currency"`
+	OriginalAmount          int64   `json:"original_amount"`
+	ExchangeRate            float64 `json:"exchange_rate"`
+	Type                    string  `json:"type"` // income, expense
+	Category                string  `json:"category" binding:"required"`
+	Title                   string  `json:"title"`
+	Note                    string  `json:"note"`
+	PaymentMethod           string  `json:"payment_method"`
+	WishID                  *uint   `json:"wish_id"`
+	OccurredAt              string  `json:"occurred_at"`
+	IsInstallment           *bool   `json:"is_installment"`
+	ClearInstallment        bool    `json:"clear_installment"`
+	InstallmentChannelCode  string  `json:"installment_channel_code"`
+	InstallmentTotalAmount  int64   `json:"installment_total_amount"`
+	InstallmentMonths       int     `json:"installment_months"`
+	InstallmentMonthlyPay   int64   `json:"installment_monthly_pay"`
+	InstallmentRemainMonths int     `json:"installment_remain_months"`
+	RepaymentDay            int     `json:"repayment_day"`
+	InstallmentFeeMode      string  `json:"installment_fee_mode"`
+	InstallmentFeeValue     int64   `json:"installment_fee_value"`
+	FirstDueDate            string  `json:"first_due_date"`
+	ClientRequestID         string  `json:"client_request_id"`
 }
 
-// CreateTransaction 记一笔 (支持分期付款与心愿单联动)
+func normalizeCurrencyCode(raw string) (string, error) {
+	code := strings.ToUpper(strings.TrimSpace(raw))
+	if code == "" {
+		return "CNY", nil
+	}
+	if len(code) != 3 {
+		return "", fmt.Errorf("币种格式无效，需为 3 位 ISO 货币代码（如 CNY / USD / JPY）")
+	}
+	for i := 0; i < len(code); i++ {
+		if code[i] < 'A' || code[i] > 'Z' {
+			return "", fmt.Errorf("币种格式无效，需为 3 位 ISO 货币代码（如 CNY / USD / JPY）")
+		}
+	}
+	return code, nil
+}
+
+func resolveCurrencyAmounts(currency string, amount int64, originalAmount int64, exchangeRate float64) (int64, int64, float64, error) {
+	if amount < 0 || originalAmount < 0 {
+		return 0, 0, 0, fmt.Errorf("金额必须大于 0")
+	}
+	if currency == "CNY" {
+		if amount <= 0 {
+			return 0, 0, 0, fmt.Errorf("金额必须大于 0")
+		}
+		return amount, amount, 1.0, nil
+	}
+	if originalAmount <= 0 {
+		return 0, 0, 0, fmt.Errorf("外币记账请填写原币种金额")
+	}
+	if amount > 0 {
+		rate := exchangeRate
+		if rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
+			rate = roundRate6(float64(amount) / float64(originalAmount))
+		} else {
+			rate = roundRate6(rate)
+		}
+		return amount, originalAmount, rate, nil
+	}
+	rate := exchangeRate
+	if rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
+		var ok bool
+		rate, ok = LookupExchangeRateToCNY(currency)
+		if !ok || rate <= 0 {
+			return 0, 0, 0, fmt.Errorf("请提供汇率或折合人民币金额")
+		}
+	}
+	rate = roundRate6(rate)
+	converted := int64(math.Round(float64(originalAmount) * rate))
+	if converted < 1 {
+		converted = 1
+	}
+	return converted, originalAmount, rate, nil
+}
+
+// CreateTransaction 记一笔 (支持多币种折算、分期付款与心愿单联动)
 func CreateTransaction(c *gin.Context) {
 	var req TransactionRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		Error(c, http.StatusBadRequest, "请填写金额、类型(支出/收入)与分类")
 		return
 	}
-	if req.Amount <= 0 {
-		Error(c, http.StatusBadRequest, "金额必须大于 0")
+
+	currency, err := normalizeCurrencyCode(req.Currency)
+	if err != nil {
+		Error(c, http.StatusBadRequest, err.Error())
 		return
 	}
+	resolvedAmount, resolvedOriginal, resolvedRate, err := resolveCurrencyAmounts(
+		currency, req.Amount, req.OriginalAmount, req.ExchangeRate,
+	)
+	if err != nil {
+		Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Amount = resolvedAmount
 
 	occurred, err := ParseFlexTime(req.OccurredAt)
 	if err != nil && strings.TrimSpace(req.OccurredAt) != "" {
@@ -97,6 +165,10 @@ func CreateTransaction(c *gin.Context) {
 	}
 
 	if req.IsInstallment != nil && *req.IsInstallment {
+		if currency != "CNY" {
+			Error(c, http.StatusBadRequest, "分期付款仅支持人民币 (CNY)")
+			return
+		}
 		if req.InstallmentMonths > installmentMonthsLimit {
 			Error(c, http.StatusBadRequest, "分期期数上限为 60 期")
 			return
@@ -124,14 +196,17 @@ func CreateTransaction(c *gin.Context) {
 	}
 
 	record := models.Transaction{
-		Amount:        req.Amount,
-		Type:          txType,
-		Category:      strings.TrimSpace(req.Category),
-		Title:         strings.TrimSpace(req.Title),
-		Note:          strings.TrimSpace(req.Note),
-		PaymentMethod: strings.TrimSpace(req.PaymentMethod),
-		WishID:        req.WishID,
-		OccurredAt:    occurred,
+		Amount:         req.Amount,
+		Currency:       currency,
+		OriginalAmount: resolvedOriginal,
+		ExchangeRate:   resolvedRate,
+		Type:           txType,
+		Category:       strings.TrimSpace(req.Category),
+		Title:          strings.TrimSpace(req.Title),
+		Note:           strings.TrimSpace(req.Note),
+		PaymentMethod:  strings.TrimSpace(req.PaymentMethod),
+		WishID:         req.WishID,
+		OccurredAt:     occurred,
 	}
 	if clientRequestID != "" {
 		record.ClientRequestID = &clientRequestID
@@ -292,6 +367,17 @@ func GetTransactions(c *gin.Context) {
 		if !txs[i].OccurredAt.IsZero() {
 			txs[i].OccurredAt = txs[i].OccurredAt.In(config.BeijingLocation)
 		}
+		cur := strings.ToUpper(strings.TrimSpace(txs[i].Currency))
+		if cur == "" {
+			cur = "CNY"
+		}
+		txs[i].Currency = cur
+		if cur == "CNY" && txs[i].OriginalAmount == 0 && txs[i].Amount > 0 {
+			txs[i].OriginalAmount = txs[i].Amount
+			txs[i].ExchangeRate = 1.0
+		} else if txs[i].ExchangeRate <= 0 {
+			txs[i].ExchangeRate = 1.0
+		}
 		if txs[i].IsInstallment {
 			_, autoRemain := CalculateElapsedInstallmentMonths(txs[i].OccurredAt, txs[i].InstallmentMonths, txs[i].RepaymentDay, now)
 			if txs[i].InstallmentRemainMonths > autoRemain {
@@ -324,11 +410,12 @@ func GetTransactionSummary(c *gin.Context) {
 	end := start.AddDate(0, 1, 0)
 
 	var txs []models.Transaction
-	db.DB.Select("type, category, amount, source, fee_amount").Where("occurred_at >= ? AND occurred_at < ?", start, end).Find(&txs)
+	db.DB.Select("type, category, amount, source, fee_amount, currency, original_amount").Where("occurred_at >= ? AND occurred_at < ?", start, end).Find(&txs)
 
 	var totalExpense int64
 	var totalIncome int64
 	categoryBreakdown := make(map[string]int64)
+	foreignCurrencyBreakdown := make(map[string]int64)
 
 	for _, tx := range txs {
 		if tx.Type == "expense" {
@@ -342,19 +429,24 @@ func GetTransactionSummary(c *gin.Context) {
 				totalExpense += expensePart
 				categoryBreakdown[cat] += expensePart
 			}
+			cur := strings.ToUpper(strings.TrimSpace(tx.Currency))
+			if cur != "" && cur != "CNY" && tx.OriginalAmount > 0 && tx.Source != "installment_repay" {
+				foreignCurrencyBreakdown[cur] += tx.OriginalAmount
+			}
 		} else if tx.Type == "income" {
 			totalIncome += tx.Amount
 		}
 	}
 
 	Success(c, gin.H{
-		"year":               y,
-		"month":              m,
-		"total_expense":      totalExpense,
-		"total_income":       totalIncome,
-		"balance":            totalIncome - totalExpense,
-		"category_breakdown": categoryBreakdown,
-		"count":              len(txs),
+		"year":                       y,
+		"month":                      m,
+		"total_expense":              totalExpense,
+		"total_income":               totalIncome,
+		"balance":                    totalIncome - totalExpense,
+		"category_breakdown":         categoryBreakdown,
+		"foreign_currency_breakdown": foreignCurrencyBreakdown,
+		"count":                      len(txs),
 	})
 }
 
@@ -367,6 +459,7 @@ func UpdateTransaction(c *gin.Context) {
 		return
 	}
 	oldCategory := tx.Category
+	oldAmount := tx.Amount
 
 	var req TransactionRequest
 	rawBytes, _ := io.ReadAll(c.Request.Body)
@@ -374,23 +467,95 @@ func UpdateTransaction(c *gin.Context) {
 		Error(c, http.StatusBadRequest, "请求参数无效")
 		return
 	}
-	if req.Amount == 0 || strings.TrimSpace(req.Category) == "" {
+	var rawKeys map[string]json.RawMessage
+	_ = json.Unmarshal(rawBytes, &rawKeys)
+
+	hasCurrency := hasJSONValue(rawKeys, "currency")
+	hasOriginal := hasJSONValue(rawKeys, "original_amount")
+	hasRate := hasJSONValue(rawKeys, "exchange_rate")
+
+	if strings.TrimSpace(req.Category) == "" {
 		Error(c, http.StatusBadRequest, "请填写金额、类型(支出/收入)与分类")
 		return
 	}
-	var rawKeys map[string]json.RawMessage
-	_ = json.Unmarshal(rawBytes, &rawKeys)
 	if req.Amount < 0 {
 		Error(c, http.StatusBadRequest, "金额必须大于 0")
 		return
 	}
 
-	if tx.Source == "installment_repay" && req.Amount != tx.Amount {
+	existingCurrency := strings.ToUpper(strings.TrimSpace(tx.Currency))
+	if existingCurrency == "" {
+		existingCurrency = "CNY"
+	}
+
+	var targetCurrency string
+	var resolvedAmount, resolvedOriginal int64
+	var resolvedRate float64
+
+	if !hasCurrency && !hasOriginal && !hasRate {
+		// 兼容未携带多币种字段的旧端 (Web / macOS)：保留原币种与原币金额
+		if req.Amount <= 0 {
+			Error(c, http.StatusBadRequest, "请填写金额、类型(支出/收入)与分类")
+			return
+		}
+		targetCurrency = existingCurrency
+		resolvedAmount = req.Amount
+		if targetCurrency == "CNY" {
+			resolvedOriginal = req.Amount
+			resolvedRate = 1.0
+		} else {
+			resolvedOriginal = tx.OriginalAmount
+			if resolvedOriginal <= 0 {
+				resolvedOriginal = req.Amount
+			}
+			if req.Amount != oldAmount {
+				resolvedRate = roundRate6(float64(req.Amount) / float64(resolvedOriginal))
+			} else if tx.ExchangeRate > 0 {
+				resolvedRate = roundRate6(tx.ExchangeRate)
+			} else {
+				resolvedRate = roundRate6(float64(req.Amount) / float64(resolvedOriginal))
+			}
+		}
+	} else {
+		var err error
+		if hasCurrency {
+			targetCurrency, err = normalizeCurrencyCode(req.Currency)
+			if err != nil {
+				Error(c, http.StatusBadRequest, err.Error())
+				return
+			}
+		} else {
+			targetCurrency = existingCurrency
+		}
+
+		origInput := req.OriginalAmount
+		if !hasOriginal && targetCurrency != "CNY" {
+			origInput = tx.OriginalAmount
+		}
+		rateInput := req.ExchangeRate
+		if !hasRate && targetCurrency != "CNY" && targetCurrency == existingCurrency {
+			rateInput = tx.ExchangeRate
+		}
+
+		resolvedAmount, resolvedOriginal, resolvedRate, err = resolveCurrencyAmounts(
+			targetCurrency, req.Amount, origInput, rateInput,
+		)
+		if err != nil {
+			Error(c, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	if tx.Source == "installment_repay" && (resolvedAmount != tx.Amount || targetCurrency != "CNY") {
 		Error(c, http.StatusBadRequest, "分期还款账目金额不可直接修改；如需变动请在分期计划中撤销还款后重新标记")
 		return
 	}
 
-	tx.Amount = req.Amount
+	req.Amount = resolvedAmount
+	tx.Amount = resolvedAmount
+	tx.Currency = targetCurrency
+	tx.OriginalAmount = resolvedOriginal
+	tx.ExchangeRate = resolvedRate
 	if txType := strings.TrimSpace(req.Type); txType != "" {
 		if !validTxTypes[txType] {
 			Error(c, http.StatusBadRequest, "type 仅支持 expense / income")
@@ -453,6 +618,10 @@ func UpdateTransaction(c *gin.Context) {
 	}
 
 	if req.IsInstallment != nil && *req.IsInstallment {
+		if targetCurrency != "CNY" {
+			Error(c, http.StatusBadRequest, "分期付款仅支持人民币 (CNY)")
+			return
+		}
 		if req.InstallmentMonths > installmentMonthsLimit {
 			Error(c, http.StatusBadRequest, "分期期数上限为 60 期")
 			return

@@ -50,12 +50,15 @@ type Attachment struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
-// Transaction 独立记账记录 (单位：分，避免浮点数精度误差，如 1250 表示 12.50 元)
+// Transaction 独立记账记录 (amount 统一为本位币 CNY 分，外币记账同时保留 original_amount 与 exchange_rate)
 type Transaction struct {
-	ID            uint      `gorm:"primaryKey;index:idx_tx_occurred_id,priority:2" json:"id"`
-	Amount        int64     `gorm:"not null" json:"amount"`                                           // 分
-	Type          string    `gorm:"index;index:idx_tx_type_occurred,priority:1;not null" json:"type"` // "income" 或 "expense"
-	Category      string    `gorm:"index;not null" json:"category"`                                   // 餐饮, 交通, 购物, 娱乐, 学习, 住房, 医疗, 其他
+	ID             uint      `gorm:"primaryKey;index:idx_tx_occurred_id,priority:2" json:"id"`
+	Amount         int64     `gorm:"not null" json:"amount"`                                           // 本位币人民币分
+	Currency       string    `gorm:"size:8;default:'CNY';index" json:"currency"`                       // 原币种 ISO-4217 代码 (默认 CNY)
+	OriginalAmount int64     `gorm:"default:0" json:"original_amount"`                                 // 原币种最小单位整数 (如 20.00 美元为 2000)
+	ExchangeRate   float64   `gorm:"default:1" json:"exchange_rate"`                                   // 锁定汇率：1 Currency = ExchangeRate CNY
+	Type           string    `gorm:"index;index:idx_tx_type_occurred,priority:1;not null" json:"type"` // "income" 或 "expense"
+	Category       string    `gorm:"index;not null" json:"category"`                                   // 餐饮, 交通, 购物, 娱乐, 学习, 住房, 医疗, 其他
 	Title         string    `json:"title"`
 	Note          string    `json:"note"`
 	PaymentMethod string    `json:"payment_method"`
@@ -289,4 +292,12 @@ type SyncTombstone struct {
 	EntityType string    `gorm:"size:32;not null;uniqueIndex:idx_sync_tombstone_entity" json:"entity_type"`
 	EntityID   uint      `gorm:"not null;uniqueIndex:idx_sync_tombstone_entity" json:"entity_id"`
 	DeletedAt  time.Time `gorm:"index;not null" json:"deleted_at"`
+}
+
+// ExchangeRate 对人民币汇率缓存表 (1 Code = RateToCNY CNY)
+type ExchangeRate struct {
+	Code      string    `gorm:"primaryKey;size:8" json:"code"`
+	RateToCNY float64   `gorm:"not null" json:"rate_to_cny"`
+	Source    string    `gorm:"size:32" json:"source"`
+	UpdatedAt time.Time `json:"updated_at"`
 }

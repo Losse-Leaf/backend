@@ -730,8 +730,11 @@ func ResolveWish(c *gin.Context) {
 				}
 			}
 			newTx := models.Transaction{
-				Amount:        req.ActualCost,
-				Type:          "expense",
+				Amount:         req.ActualCost,
+				Currency:       "CNY",
+				OriginalAmount: req.ActualCost,
+				ExchangeRate:   1,
+				Type:           "expense",
 				Category:      category,
 				Title:         displayTitle,
 				Note:          fmt.Sprintf("心愿归册支出 (类别: %s, 方案: %s)", wish.Kind, resType),

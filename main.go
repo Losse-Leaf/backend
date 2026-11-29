@@ -165,8 +165,9 @@ func main() {
 		// 年度生活年鉴 (公开只读)
 		v1.GET("/almanac/summary", handlers.GetAnnualAlmanacSummary)
 
-		// 全局自定义分类字典 (公开只读)
+		// 全局自定义分类字典与汇率表 (公开只读)
 		v1.GET("/categories", handlers.GetCategories)
+		v1.GET("/exchange-rates", handlers.GetExchangeRates)
 
 		// === 管理员写权限受保护接口 ===
 		write := v1.Group("")

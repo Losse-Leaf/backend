@@ -422,15 +422,18 @@ func CreateInstallmentPlan(c *gin.Context) {
 			cat = "购物"
 		}
 		purchaseTx := models.Transaction{
-			Amount:        req.Principal,
-			Type:          "expense",
-			Category:      cat,
-			Title:         req.Title,
-			PaymentMethod: channel.Name,
-			OccurredAt:    purchaseOccurredAt,
-			Source:        "installment_purchase",
-			CreatedAt:     now,
-			UpdatedAt:     now,
+			Amount:         req.Principal,
+			Currency:       "CNY",
+			OriginalAmount: req.Principal,
+			ExchangeRate:   1,
+			Type:           "expense",
+			Category:       cat,
+			Title:          req.Title,
+			PaymentMethod:  channel.Name,
+			OccurredAt:     purchaseOccurredAt,
+			Source:         "installment_purchase",
+			CreatedAt:      now,
+			UpdatedAt:      now,
 		}
 		if err := dbTx.Create(&purchaseTx).Error; err != nil {
 			dbTx.Rollback()
@@ -789,6 +792,9 @@ func PayInstallmentItem(c *gin.Context) {
 	// 生成还款支出账目流水
 	repayTx := models.Transaction{
 		Amount:            paidAmount,
+		Currency:          "CNY",
+		OriginalAmount:    paidAmount,
+		ExchangeRate:      1,
 		Type:              "expense",
 		Category:          "利息手续费",
 		Title:             fmt.Sprintf("%s · 第 %d/%d 期", plan.Title, item.Seq, plan.Periods),
@@ -1017,6 +1023,9 @@ func SettleInstallmentPlan(c *gin.Context) {
 	// 生成结清流水
 	repayTx := models.Transaction{
 		Amount:            req.PaidAmount,
+		Currency:          "CNY",
+		OriginalAmount:    req.PaidAmount,
+		ExchangeRate:      1,
 		Type:              "expense",
 		Category:          "利息手续费",
 		Title:             fmt.Sprintf("%s · 提前结清", plan.Title),

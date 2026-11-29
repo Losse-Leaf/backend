@@ -94,6 +94,7 @@ func InitDB(dbPath string) (*gorm.DB, error) {
 		&models.InstallmentItem{},
 		&models.CategoryOption{},
 		&models.CategoryRule{},
+		&models.ExchangeRate{},
 		&models.SiteConfig{},
 		&models.Device{},
 		&models.PairTicket{},
@@ -112,6 +113,9 @@ func InitDB(dbPath string) (*gorm.DB, error) {
 	_ = database.Exec("CREATE INDEX IF NOT EXISTS idx_wish_status_kind_created ON wishes(status, kind, created_at DESC);").Error
 	// 历史器物伴生散页曾使用契约外的 type="gear"，统一归入 life 并推进 updated_at。
 	_ = database.Exec("UPDATE life_entries SET type = 'life', updated_at = ? WHERE type = 'gear'", config.NowInBeijing()).Error
+	// 存量记账记录默认归属人民币 (CNY)，补齐 original_amount 与 exchange_rate
+	_ = database.Exec("UPDATE transactions SET currency = 'CNY', original_amount = amount, exchange_rate = 1 WHERE currency IS NULL OR currency = ''").Error
+	_ = database.Exec("UPDATE transactions SET original_amount = amount, exchange_rate = 1 WHERE currency = 'CNY' AND original_amount = 0 AND amount > 0").Error
 	// Web 端「信用卡 / 自定义分期」历史上直接发 installment_channel_code='custom'
 	// 升级为真实渠道行后 custom 与普通渠道同规则：必须存在、还款日单源化。
 	EnsureCustomInstallmentChannel(database)
